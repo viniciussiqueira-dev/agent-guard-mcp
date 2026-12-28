@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 import secrets
 import threading
@@ -28,14 +29,43 @@ _RISK_ORDER: dict[RiskLevel, int] = {
     RiskLevel.CRITICAL: 3,
 }
 
+MAX_NESTING_DEPTH = 10
+MAX_APPROVAL_TTL_SECONDS = 3600
+
+
+def check_payload_safety(value: Any, *, max_depth: int = MAX_NESTING_DEPTH, _depth: int = 0) -> tuple[bool, str]:
+    """Reject deeply nested containers (recursion DoS) and non-finite floats (NaN/Infinity)."""
+    if _depth > max_depth:
+        return False, "arguments_too_deep"
+    if isinstance(value, float):
+        if math.isnan(value) or math.isinf(value):
+            return False, "invalid_numeric_value"
+        return True, "safe"
+    if isinstance(value, dict):
+        for k, v in value.items():
+            if isinstance(k, float) and (math.isnan(k) or math.isinf(k)):
+                return False, "invalid_numeric_value"
+            ok, reason = check_payload_safety(v, max_depth=max_depth, _depth=_depth + 1)
+            if not ok:
+                return False, reason
+        return True, "safe"
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            ok, reason = check_payload_safety(item, max_depth=max_depth, _depth=_depth + 1)
+            if not ok:
+                return False, reason
+        return True, "safe"
+    return True, "safe"
+
 
 def canonical_args_hash(arguments: dict[str, Any]) -> str:
-    """Return a deterministic SHA-256 hex digest of canonical JSON arguments."""
+    """Return a deterministic SHA-256 hex digest of canonical strict JSON arguments."""
     encoded = json.dumps(
         arguments,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=True,
+        allow_nan=False,
         default=str,
     ).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
@@ -109,10 +139,13 @@ class ApprovalToken:
 class ApprovalIssuer:
     """Issues and verifies HMAC-SHA256 HITL tokens with single-use anti-replay."""
 
-    def __init__(self, secret_key: bytes) -> None:
+    def __init__(self, secret_key: bytes, *, max_ttl_seconds: int = MAX_APPROVAL_TTL_SECONDS) -> None:
         if len(secret_key) < 16:
             raise ValueError("secret_key must be at least 16 bytes")
+        if max_ttl_seconds <= 0:
+            raise ValueError("max_ttl_seconds must be positive")
         self._secret_key = secret_key
+        self._max_ttl_seconds = max_ttl_seconds
         self._used_nonces: dict[str, float] = {}
         self._lock = threading.Lock()
 
@@ -125,7 +158,12 @@ class ApprovalIssuer:
         expires_at: float,
         approver: str,
     ) -> str:
-        msg = f"{agent_id}|{tool_name}|{args_hash}|{nonce}|{expires_at:.6f}|{approver}".encode("utf-8")
+        # Canonical JSON array eliminates delimiter-injection ambiguity.
+        msg = json.dumps(
+            [agent_id, tool_name, args_hash, nonce, f"{expires_at:.6f}", approver],
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
         return hmac.new(self._secret_key, msg, hashlib.sha256).hexdigest()
 
     def issue(
@@ -139,8 +177,11 @@ class ApprovalIssuer:
         now: float | None = None,
     ) -> ApprovalToken:
         """Issue a signed approval bound to agent, tool, and canonical arguments."""
-        if ttl_seconds <= 0:
-            raise ValueError("ttl_seconds must be positive")
+        if ttl_seconds <= 0 or ttl_seconds > self._max_ttl_seconds:
+            raise ValueError(f"ttl_seconds must be in (0, {self._max_ttl_seconds}]")
+        safe, reason = check_payload_safety(arguments)
+        if not safe:
+            raise ValueError(f"unsafe approval arguments: {reason}")
         current = time.time() if now is None else now
         expires_at = current + ttl_seconds
         nonce = secrets.token_hex(16)
@@ -166,6 +207,10 @@ class ApprovalIssuer:
         now: float | None = None,
     ) -> tuple[bool, str]:
         """Verify token signature, scope, expiry, and nonce uniqueness (fail-closed)."""
+        safe, reason = check_payload_safety(arguments)
+        if not safe:
+            return False, reason
+
         current = time.time() if now is None else now
         expected_args_hash = canonical_args_hash(arguments)
 
@@ -193,7 +238,6 @@ class ApprovalIssuer:
             return False, "approval_expired"
 
         with self._lock:
-            # Prune expired nonces to bound memory.
             expired = [k for k, exp in self._used_nonces.items() if current > exp]
             for k in expired:
                 del self._used_nonces[k]
@@ -221,12 +265,17 @@ def validate_arguments(spec: ToolSpec, arguments: dict[str, Any]) -> tuple[bool,
     if not isinstance(arguments, dict):
         return False, "arguments_must_be_object"
 
+    safe, safety_reason = check_payload_safety(arguments)
+    if not safe:
+        return False, safety_reason
+
     for key in arguments:
         if not isinstance(key, str):
             return False, "argument_key_not_string"
         if key in spec.forbidden_keys:
             return False, f"forbidden_argument_key:{key}"
-        if not spec.allow_extra_args and spec.arg_rules and key not in spec.arg_rules:
+        # Zero-arg tools also fail-closed unless allow_extra_args=True.
+        if not spec.allow_extra_args and key not in spec.arg_rules:
             return False, f"unexpected_argument:{key}"
 
     for arg_name, rule in spec.arg_rules.items():
@@ -261,9 +310,18 @@ def evaluate_policy(
     now: float | None = None,
 ) -> Decision:
     """Evaluate least-privilege authorization, schema rules, and HITL controls."""
-    # Payload size limit prevents DoS / oversized context smuggling.
+    safe, safety_reason = check_payload_safety(arguments)
+    if not safe:
+        return Decision(
+            allowed=False,
+            status="blocked",
+            reason=safety_reason,
+            owasp_tags=("LLM10",),
+            atlas_tags=("AML.T0029",),
+        )
+
     encoded_size = len(
-        json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+        json.dumps(arguments, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str).encode("utf-8")
     )
     if encoded_size > policy.max_payload_bytes:
         return Decision(

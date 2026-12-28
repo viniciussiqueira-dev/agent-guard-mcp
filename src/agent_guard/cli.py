@@ -44,7 +44,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="agent-guard", description="Zero-trust MCP tool firewall CLI")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_eval = sub.add_parser("eval", help="Run the 20-case adversarial & benign benchmark")
+    p_eval = sub.add_parser("eval", help="Run the 28-case deterministic regression & adversarial benchmark")
     p_eval.add_argument("--json", action="store_true", help="Print full JSON report")
     p_eval.add_argument("--audit-out", default=None, help="Optional JSONL path to write hash-chained audit logs")
     p_eval.set_defaults(func=_cmd_eval)

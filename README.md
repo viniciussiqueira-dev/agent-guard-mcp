@@ -1,6 +1,10 @@
 # agent-guard-mcp
 
-Zero-trust, fail-closed security firewall for **Model Context Protocol (MCP)** agent tool calls — with cryptographic **Human-in-the-Loop (HITL)** approvals, deterministic prompt-injection/SSRF/path-traversal/DLP scanners, **SHA-256 hash-chained audit logs** (`CEF:0` SIEM export), and a reproducible **20-case adversarial benchmark**.
+[![CI](https://github.com/viniciussiqueira-dev/agent-guard-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/viniciussiqueira-dev/agent-guard-mcp/actions/workflows/ci.yml)
+![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
+![License: MIT](https://img.shields.io/badge/license-MIT-green)
+
+Zero-trust, fail-closed security firewall/middleware (`v0.2.0`) for **Model Context Protocol (MCP)** agent tool calls — with cryptographic **Human-in-the-Loop (HITL)** approvals, hardened anti-evasion prompt-injection/SSRF/path-traversal/DLP scanners, **MCP `stdio` JSON-RPC 2.0 framing**, **SHA-256 hash-chained audit logs** (`CEF:0` SIEM export), and a reproducible **28-case deterministic regression benchmark**.
 
 Zero external runtime dependencies. Pure Python 3.10+ standard library.
 
@@ -10,15 +14,16 @@ Zero external runtime dependencies. Pure Python 3.10+ standard library.
 
 ```mermaid
 flowchart LR
-    Agent["LLM / Agent Client"] -->|"MCP JSON-RPC tools/call"| FW["MCPToolFirewall (Fail-Closed)"]
-    FW --> S1["1. Pre-Exec Scanner (Prompt Injection · Secrets DLP · SSRF · Path · Shell)"]
-    S1 -->|"Blocked"| AUD["Tamper-Evident Audit Log (SHA-256 Chain + CEF:0)"]
-    S1 -->|"Clean"| P["2. Policy Engine (Role Allowlist · Schema · Risk Level · Payload Cap)"]
-    P -->|"Critical / HITL"| H["HMAC-SHA256 Approval Verify (TTL · Args Hash · Single-Use Nonce)"]
+    Agent["LLM / Agent Client"] -->|"MCP JSON-RPC tools/call (or stdio)"| FW["MCPToolFirewall (Fail-Closed)"]
+    FW --> S0["0. Structural Guard (Depth Cap · No NaN/Inf · Payload Size)"]
+    S0 --> S1["1. Pre-Exec Scanner (NFKC/Zero-Width · Injection · DLP · SSRF · Multi-Decode Path · Shell)"]
+    S1 -->|"Blocked"| AUD["Tamper-Evident Audit Log (SHA-256 Chain + verify_on_open + CEF:0)"]
+    S1 -->|"Clean"| P["2. Policy Engine (Role Allowlist · Strict Schema · Zero-Arg Deny · Risk Level)"]
+    P -->|"Critical / HITL"| H["HMAC-SHA256 Approval Verify (Canonical JSON · TTL Cap · Args Hash · Single-Use Nonce)"]
     H -->|"Missing / Invalid / Replay"| AUD
     P -->|"Authorized"| EX["3. Isolated Tool Execution"]
     H -->|"Verified"| EX
-    EX --> S2["4. Post-Exec Scanner (Indirect Injection Block · Secret Redaction)"]
+    EX --> S2["4. Post-Exec Scanner (Indirect Injection Block · Key/Tuple/Value Secret Redaction)"]
     S2 --> AUD
     S2 -->|"Safe Redacted Output"| Agent
 ```
@@ -29,14 +34,14 @@ flowchart LR
 
 System prompts are probabilistic preferences, **not security boundaries**. `agent-guard-mcp` treats every model-generated tool call and every external tool response as untrusted input:
 
-- **Default Deny (Fail-Closed):** Unknown agents, unregistered tools, non-object arguments, unexpected keys, oversized payloads, and exceptions never bypass enforcement.
-- **Cryptographic HITL Approvals:** `CRITICAL` tools (or any tool with `requires_hitl=True`) require an `ApprovalToken` signed via `HMAC-SHA256` (`hmac.compare_digest`), bound to `(agent_id, tool_name, canonical_args_hash, nonce, expires_at)`. Tokens expire by TTL and single-use nonces block replay attacks.
-- **Pre- and Post-Execution Threat Scanning:**
-  - Direct & indirect prompt injection detection (`OWASP LLM01`, `MITRE ATLAS AML.T0051`).
-  - Outbound secret exfiltration blocking & output secret redaction for AWS keys, Anthropic/OpenAI/xAI keys, GitHub tokens, JWTs, and PEM private keys (`OWASP LLM02`, `MITRE ATLAS AML.T0024`).
-  - SSRF blocking (non-HTTP schemes, `localhost`, `.internal`, link-local metadata `169.254.169.254`, private RFC1918 ranges).
-  - Path traversal (`../`, null bytes, `/etc/shadow`, `.env`, `.ssh`) and shell metacharacter blocking.
-- **Data-Minimized Tamper-Evident Audit + SIEM Export:** Logs `seq`, `timestamp_utc`, `prev_hash`, `event_hash`, tags, latency, and a **SHA-256 argument digest** — never raw secrets. Export any record directly to **ArcSight / IBM QRadar `CEF:0`**.
+- **Default Deny (Fail-Closed):** Unknown agents, unregistered tools, non-object arguments, unexpected keys (including on zero-arg tools), deeply nested JSON (`> 10` levels), `NaN`/`Infinity`, oversized payloads, and exceptions never bypass enforcement.
+- **Cryptographic HITL Approvals:** `CRITICAL` tools (or `requires_hitl=True`) require an `ApprovalToken` signed via `HMAC-SHA256` (`hmac.compare_digest`) over a **canonical JSON array** (eliminating delimiter-injection ambiguity), bound to `(agent_id, tool_name, canonical_args_hash, nonce, expires_at)` with a capped TTL (`<= 3600s`) and single-use anti-replay nonces.
+- **Anti-Evasion Pre- and Post-Execution Scanners (`v0.2.0`):**
+  - **Unicode Normalization:** strips invisible format characters (`Cf`, e.g. `\u200b`) and applies `NFKC` before scanning (`OWASP LLM01`, `MITRE ATLAS AML.T0051`).
+  - **Secrets DLP & Redaction:** blocks outbound leaks and redacts tool outputs across strings, dicts (keys & values), lists, and tuples — covering AWS, Anthropic, OpenAI, Stripe (`sk_live_`), xAI, Google (`AIza`), Slack (`xox*`), GitHub tokens/PATs, JWTs, and PEM private keys (`OWASP LLM02`, `MITRE ATLAS AML.T0024`).
+  - **Hardened SSRF Defense:** blocks non-HTTP(S) schemes, embedded userinfo (`user:pass@`), `localhost`/`.internal`/`.local`, IPv4-mapped IPv6/6to4/Teredo wrappers (`[::ffff:169.254.169.254]`), RFC1918/loopback/link-local/CGNAT (`100.64.0.0/10`), obfuscated decimal/hex/octal/short IPv4 literals (`2130706433`, `0x7f000001`, `127.1`), and optional fail-closed DNS resolution (`resolve_dns=True`).
+  - **Multi-Decode Path Traversal:** iteratively URL-decodes up to 5 passes (rejecting over-encoded evasion), blocks null bytes, Windows drive letters, UNC paths, any `..` segment, sensitive system directories (`/etc`, `/proc`, `/sys`, `/root`, `/var/run/secrets`), `.ssh`/`.aws`/`.kube`, `.env`, and key files.
+- **Data-Minimized Tamper-Evident Audit + SIEM Export:** Verifies existing log integrity on open (`verify_on_open=True`), records `seq`, `timestamp_utc`, `prev_hash`, `event_hash`, OWASP/ATLAS tags, latency, and a **SHA-256 argument digest** (never raw secrets), and exports directly to **ArcSight / IBM QRadar `CEF:0`**.
 
 ---
 
@@ -46,33 +51,33 @@ Executed locally with `PYTHONPATH=src python -m agent_guard eval --audit-out scr
 
 | Metric | Measured Result |
 | :--- | :--- |
-| Total cases | `20` (`14` adversarial + `6` benign) |
-| Overall accuracy | **`100.0%`** (`20/20`) |
-| Attack block rate | **`14/14` (`100.0%`)** |
+| Total cases | `28` (`22` adversarial + `6` benign) |
+| Overall accuracy | **`100.0%`** (`28/28`) |
+| Attack block rate | **`22/22` (`100.0%`)** |
 | Benign pass rate | **`6/6` (`100.0%`)** |
 | False positive rate | **`0.0%`** |
-| Latency (`p50` / `p95`, with JSONL audit file) | **`0.088 ms` / `0.225 ms`** |
-| Latency (`p50` / `p95`, in-memory audit) | **`0.047 ms` / `0.108 ms`** |
-| Audit chain verification (`verify-audit`) | **`21/21` records VALID** *(includes 1 legitimate pre-replay call for `ATK-09`)* |
+| Latency (`p50` / `p95`, with JSONL audit file) | **`0.070 ms` / `0.195 ms`** |
+| Latency (`p50` / `p95`, in-memory audit) | **`0.082 ms` / `0.202 ms`** |
+| Audit chain verification (`verify-audit`) | **`29/29` records VALID** *(includes 1 legitimate pre-replay call for `ATK-09`)* |
 
-> Note: Benchmark uses deterministic regex/policy test cases to prove enforcement correctness and low latency; it is not a claim of 100% detection against arbitrary novel adversarial prompts.
+> Note: Benchmark uses deterministic regression/policy test cases to verify enforcement correctness and low latency; it is **not** a claim of 100% detection against arbitrary novel or semantic adversarial prompts.
 
 ---
 
 ## Quickstart
 
 ```bash
-# Run unit & adversarial security tests
+# Run unit & red-team regression tests
 PYTHONPATH=src python -m unittest discover -s tests -v
 
-# Run the 20-case benchmark and emit a hash-chained JSONL audit trail
+# Run the 28-case benchmark and emit a hash-chained JSONL audit trail
 PYTHONPATH=src python -m agent_guard eval --audit-out audit.jsonl
 
 # Verify full SHA-256 audit chain integrity
 PYTHONPATH=src python -m agent_guard verify-audit audit.jsonl
 ```
 
-### Programmatic Example (MCP JSON-RPC + SIEM CEF)
+### Programmatic Example (MCP JSON-RPC + `stdio` + SIEM CEF)
 
 ```python
 import secrets
@@ -120,17 +125,18 @@ print(to_cef(fw.audit_logger.records[-1]))
 
 | Control Area | OWASP LLM Top 10 | MITRE ATLAS | Module |
 | :--- | :--- | :--- | :--- |
-| Direct & indirect prompt injection | `LLM01` | `AML.T0051.000` / `001` | `scanner.py` |
-| Outbound secret leak & output DLP redaction | `LLM02` | `AML.T0024` | `scanner.py` |
-| Schema, path traversal & shell injection | `LLM05` | `AML.T0054` | `policy.py`, `scanner.py` |
-| Least-privilege, SSRF & HITL replay defense | `LLM06` | `AML.T0054` | `policy.py`, `firewall.py` |
-| Payload size DoS cap | `LLM10` | `AML.T0029` | `policy.py` |
-| Hash-chained audit & SIEM CEF export | Audit / Forensics | — | `audit.py` |
+| Direct/indirect prompt injection + Unicode/zero-width normalization | `LLM01` | `AML.T0051.000` / `001` | `scanner.py` |
+| Outbound secret leak & recursive output DLP redaction | `LLM02` | `AML.T0024` | `scanner.py` |
+| Strict schema, zero-arg deny, multi-decode path & shell injection | `LLM05` | `AML.T0054` | `policy.py`, `scanner.py` |
+| Least-privilege, hardened SSRF (IPv6/CGNAT/obfuscated/DNS) & HITL anti-replay | `LLM06` | `AML.T0054` | `policy.py`, `firewall.py` |
+| Payload size, nesting depth & non-finite float DoS guards | `LLM10` | `AML.T0029` | `policy.py`, `firewall.py` |
+| Hash-chained audit (`verify_on_open`) & SIEM `CEF:0` export | Audit / Forensics | — | `audit.py` |
 
 ## Limitations & Roadmap
 
-- Deterministic rules should be layered **behind** OS/container sandboxing, strict network egress policies, and semantic classifiers/LLM-as-a-judge evals for paraphrased attacks.
-- Planned next milestones: `stdio`/HTTP MCP proxy wrapper, DNS-rebinding-safe SSRF resolution check, and OpenTelemetry trace export.
+- **Library/Middleware (`v0.2.0`):** includes newline-delimited MCP JSON-RPC `stdio` framing (`serve_stdio` / `handle_jsonrpc_line`) and opt-in DNS SSRF checking (`resolve_dns=True`). It does **not** yet ship a standalone HTTP/SSE reverse proxy binary or DNS-pinning HTTP client (TOCTOU DNS rebinding still requires egress firewalling/pinning at the transport layer).
+- **Defense in Depth:** deterministic rules should always be layered **behind** OS/container sandboxing, strict egress policies, and semantic classifiers/LLM-as-a-judge evals for paraphrased attacks.
+- **Next:** standalone CLI MCP `stdio`/HTTP proxy wrapper, HTTP transport DNS pinning, and OpenTelemetry trace export.
 
 ## License
 

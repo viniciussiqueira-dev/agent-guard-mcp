@@ -46,13 +46,13 @@ def to_cef(record: dict[str, Any]) -> str:
         f"cn1={int(record.get('seq', 0))} cn1Label=Seq "
         f"rt={_escape_cef_value(str(record.get('timestamp_utc', '')))}"
     )
-    return f"CEF:0|AgentGuard|MCPFirewall|0.1.0|{signature_id}|{_escape_cef_header(event_name)}|{severity}|{ext}"
+    return f"CEF:0|AgentGuard|MCPFirewall|0.2.0|{signature_id}|{_escape_cef_header(event_name)}|{severity}|{ext}"
 
 
 class AuditLogger:
     """Append-only, hash-chained, data-minimized audit trail (never logs raw secrets)."""
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(self, path: str | Path | None = None, *, verify_on_open: bool = True) -> None:
         self._path = Path(path) if path is not None else None
         self._lock = threading.Lock()
         self._seq = 0
@@ -62,6 +62,12 @@ class AuditLogger:
         if self._path is not None:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             if self._path.exists() and self._path.stat().st_size > 0:
+                if verify_on_open:
+                    ok, count, err = verify_chain(self._path)
+                    if not ok:
+                        raise ValueError(
+                            f"existing audit log failed integrity verification after {count} record(s): {err}"
+                        )
                 lines = [ln for ln in self._path.read_text(encoding="utf-8").splitlines() if ln.strip()]
                 if lines:
                     last = json.loads(lines[-1])

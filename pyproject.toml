@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-guard-mcp"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-trust, fail-closed MCP tool firewall with HMAC-SHA256 HITL approvals, DLP/prompt-injection scanning, tamper-evident SIEM audit chaining, and an adversarial eval harness."
 readme = "README.md"
 license = {text = "MIT"}

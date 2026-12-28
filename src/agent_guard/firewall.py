@@ -1,10 +1,12 @@
-"""Fail-closed MCP Tool Firewall orchestrating policy, scanning, execution, and audit."""
+"""Fail-closed MCP Tool Firewall orchestrating policy, scanning, execution, stdio framing, and audit."""
 
 from __future__ import annotations
 
+import json
+import sys
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TextIO
 
 from .audit import AuditLogger
 from .policy import (
@@ -13,6 +15,7 @@ from .policy import (
     ApprovalToken,
     ToolSpec,
     canonical_args_hash,
+    check_payload_safety,
     evaluate_policy,
 )
 from .scanner import Finding, scan_and_redact_output, scan_input_arguments
@@ -44,12 +47,14 @@ class MCPToolFirewall:
         approval_issuer: ApprovalIssuer | None = None,
         audit_logger: AuditLogger | None = None,
         block_indirect_injection: bool = True,
+        resolve_dns: bool = False,
     ) -> None:
         self._tools = dict(tools)
         self._policies = dict(policies)
         self._approval_issuer = approval_issuer
         self._audit = audit_logger if audit_logger is not None else AuditLogger()
         self._block_indirect_injection = block_indirect_injection
+        self._resolve_dns = resolve_dns
 
     @property
     def audit_logger(self) -> AuditLogger:
@@ -117,6 +122,20 @@ class MCPToolFirewall:
                 owasp_tags=("LLM05",),
             )
 
+        # 0. Structural safety check BEFORE hashing/scanning (blocks deep nesting & NaN/Inf DoS).
+        safe, safety_reason = check_payload_safety(args)
+        if not safe:
+            return self._finalize(
+                start_ns=start_ns,
+                agent_id=agent_id,
+                tool_name=str(tool_name),
+                status="blocked",
+                reason=safety_reason,
+                args_digest=canonical_args_hash({"_safety_reject": safety_reason}),
+                owasp_tags=("LLM10",),
+                atlas_tags=("AML.T0029",),
+            )
+
         args_digest = canonical_args_hash(args)
 
         policy = self._policies.get(agent_id)
@@ -146,7 +165,7 @@ class MCPToolFirewall:
             )
 
         # 1. Pre-execution deterministic threat & DLP scan on inputs.
-        input_scan = scan_input_arguments(spec, args)
+        input_scan = scan_input_arguments(spec, args, resolve_dns=self._resolve_dns)
         if not input_scan.clean:
             primary = input_scan.findings[0]
             owasp_tags = tuple(dict.fromkeys(f.owasp_tag for f in input_scan.findings))
@@ -294,3 +313,58 @@ class MCPToolFirewall:
                 },
             },
         }
+
+    def handle_jsonrpc_line(
+        self,
+        *,
+        agent_id: str,
+        raw_line: str,
+        approval_token: ApprovalToken | None = None,
+        now: float | None = None,
+    ) -> str:
+        """Parse one newline-delimited JSON-RPC 2.0 line fail-closed and return serialized response."""
+        try:
+            payload = json.loads(raw_line)
+        except (ValueError, TypeError):
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": "parse_error"},
+            }
+            return json.dumps(resp, separators=(",", ":"))
+
+        if not isinstance(payload, dict):
+            resp = {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "invalid_request"},
+            }
+            return json.dumps(resp, separators=(",", ":"))
+
+        resp = self.handle_jsonrpc(
+            agent_id=agent_id,
+            request=payload,
+            approval_token=approval_token,
+            now=now,
+        )
+        return json.dumps(resp, separators=(",", ":"))
+
+    def serve_stdio(
+        self,
+        *,
+        agent_id: str,
+        in_stream: TextIO | None = None,
+        out_stream: TextIO | None = None,
+    ) -> int:
+        """Process newline-delimited MCP JSON-RPC 2.0 requests from a stdio stream."""
+        src = sys.stdin if in_stream is None else in_stream
+        dst = sys.stdout if out_stream is None else out_stream
+        handled = 0
+        for line in src:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            dst.write(self.handle_jsonrpc_line(agent_id=agent_id, raw_line=stripped) + "\n")
+            dst.flush()
+            handled += 1
+        return handled
