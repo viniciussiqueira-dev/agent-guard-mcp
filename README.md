@@ -136,7 +136,13 @@ print(to_cef(fw.audit_logger.records[-1]))
 
 - **Library/Middleware (`v0.2.0`):** includes newline-delimited MCP JSON-RPC `stdio` framing (`serve_stdio` / `handle_jsonrpc_line`) and opt-in DNS SSRF checking (`resolve_dns=True`). It does **not** yet ship a standalone HTTP/SSE reverse proxy binary or DNS-pinning HTTP client (TOCTOU DNS rebinding still requires egress firewalling/pinning at the transport layer).
 - **Defense in Depth:** deterministic rules should always be layered **behind** OS/container sandboxing, strict egress policies, and semantic classifiers/LLM-as-a-judge evals for paraphrased attacks.
-- **Next:** standalone CLI MCP `stdio`/HTTP proxy wrapper, HTTP transport DNS pinning, and OpenTelemetry trace export.
+### Planned Roadmap (`v0.3` — Not Yet Implemented)
+
+> The modules below are **planned for `v0.3`** and are **not shipped in `v0.2.0`** yet. Issues, architecture feedback, and PRs are welcome.
+
+- **LGPD & Brazil Enterprise DLP Module (Planned):** deterministic validators and redactors for Brazilian PII and corporate/financial identifiers (`CPF` with mod-11 check digits, `CNPJ`, Pix keys, and local enterprise secret patterns) to help companies in Brazil deploy MCP agents safely and auditably.
+- **Enterprise Policy Packs & Compliance Templates (Planned):** ready-to-use guardrail profiles for SOC/SecOps, Finance, and Corporate IT environments.
+- **Standalone MCP Proxy & Transport Hardening (Planned):** standalone CLI `stdio`/HTTP-SSE proxy wrapper, transport-layer DNS pinning (mitigating TOCTOU DNS rebinding), and OpenTelemetry trace export.
 
 ## License
 
